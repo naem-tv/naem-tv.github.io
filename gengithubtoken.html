@@ -1,0 +1,375 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Генератор ссылок</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+    margin:0;padding:18px;background:#111827;color:#f3f4f6;
+    font-family:Arial,sans-serif
+}
+.container{max-width:1000px;margin:auto}
+h1{text-align:center;font-size:25px}
+.panel,.file{
+    background:#1f2937;border:1px solid #374151;
+    border-radius:8px;padding:15px;margin:15px 0
+}
+label{display:block;margin:12px 0 6px;color:#d1d5db}
+input{
+    width:100%;padding:12px;background:#111827;color:white;
+    border:1px solid #4b5563;border-radius:6px
+}
+button{
+    border:0;border-radius:6px;padding:12px 15px;
+    color:white;cursor:pointer;font-size:14px
+}
+button:disabled{opacity:.5;cursor:not-allowed}
+.generate{background:#2563eb}
+.send1{background:#dc2626}
+.send2{background:#059669}
+.send3{background:#7c3aed}
+.copy{background:#374151}
+.actions{
+    display:grid;grid-template-columns:repeat(3,1fr);
+    gap:10px;margin:15px 0
+}
+#status{
+    background:#1f2937;padding:13px;border-radius:6px;
+    margin:15px 0;line-height:1.5;overflow-wrap:anywhere
+}
+.filename{color:#93c5fd;font-weight:bold;margin-bottom:12px;overflow-wrap:anywhere}
+.link-block{margin-top:14px}
+.link-title{font-size:13px;color:#9ca3af;margin-bottom:6px}
+.link-row{display:flex;gap:8px}
+.link{
+    flex:1;min-width:0;padding:10px;background:#111827;
+    border:1px solid #4b5563;border-radius:6px;
+    overflow-wrap:anywhere;word-break:break-all;font-size:13px
+}
+@media(max-width:650px){
+    body{padding:12px}
+    .actions{grid-template-columns:1fr}
+    .link-row{flex-direction:column}
+    .copy{width:100%}
+}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>Генератор ссылок</h1>
+
+<div class="panel">
+    <b>Подключение GitHub Actions</b>
+
+    <label>GitHub Token</label>
+    <input id="token" type="password"
+           placeholder="Вставь GitHub Token"
+           autocomplete="off">
+
+    <label>Workflow-файл</label>
+    <input id="workflow" value="daily-links.yml">
+
+    <div style="font-size:12px;color:#9ca3af;margin-top:8px">
+        Токен используется только для отправки команды GitHub.
+        В HTML он не сохраняется.
+    </div>
+</div>
+
+<button class="generate" id="generateButton" onclick="generateLinks()">
+    Создать ссылки
+</button>
+
+<div id="status">Нажмите «Создать ссылки».</div>
+
+<div class="actions">
+    <button class="send1" onclick="sendFormat('long',this)">
+        Передать длинные ссылки
+    </button>
+
+    <button class="send2" onclick="sendFormat('short',this)">
+        Передать короткие ссылки
+    </button>
+
+    <button class="send3" onclick="sendFormat('film',this)">
+        Передать film.html
+    </button>
+</div>
+
+<div id="results"></div>
+
+</div>
+
+<script>
+const ORIGINAL =
+"PGtycGFubz48aW5jbHVkZSB1cmw9Ii9cL2dldHRyYWZ1cy5naXRodWIuaW8vc2Vya2FiL25ldy54bWwiLz48L2tycGFubz4";
+
+let generatedFiles = [];
+let repository = null;
+
+function encodePath(path){
+    return path.split("/")
+        .map(part => encodeURIComponent(part))
+        .join("/");
+}
+
+async function makeHash(value){
+    const data = new TextEncoder().encode(value);
+    const hash = await crypto.subtle.digest("SHA-512",data);
+
+    let binary = "";
+    new Uint8Array(hash).forEach(byte=>{
+        binary += String.fromCharCode(byte);
+    });
+
+    return btoa(binary)
+        .replace(/\+/g,"-")
+        .replace(/\//g,"_")
+        .replace(/=+$/g,"");
+}
+
+async function copyText(value,button){
+    try{
+        await navigator.clipboard.writeText(value);
+        const old = button.textContent;
+        button.textContent = "Скопировано";
+        setTimeout(()=>button.textContent=old,1500);
+    }catch(error){
+        alert("Не удалось скопировать ссылку.");
+    }
+}
+
+function createLinkBlock(title,url){
+    const block=document.createElement("div");
+    block.className="link-block";
+
+    const label=document.createElement("div");
+    label.className="link-title";
+    label.textContent=title;
+
+    const row=document.createElement("div");
+    row.className="link-row";
+
+    const link=document.createElement("div");
+    link.className="link";
+    link.textContent=url;
+
+    const button=document.createElement("button");
+    button.className="copy";
+    button.textContent="Копировать";
+    button.onclick=()=>copyText(url,button);
+
+    row.append(link,button);
+    block.append(label,row);
+
+    return block;
+}
+
+async function generateLinks(){
+    const status=document.getElementById("status");
+    const results=document.getElementById("results");
+    const generateButton=document.getElementById("generateButton");
+
+    results.innerHTML="";
+    generatedFiles=[];
+    repository=null;
+    generateButton.disabled=true;
+
+    try{
+        status.textContent="Получаю список ID...";
+
+        const host=location.hostname.toLowerCase();
+
+        if(!host.endsWith(".github.io")){
+            throw new Error("Генератор должен находиться на GitHub Pages.");
+        }
+
+        const owner=host.slice(0,-".github.io".length);
+        const repo=owner+".github.io";
+
+        const repoResponse=await fetch(
+            `https://api.github.com/repos/${owner}/${repo}`
+        );
+
+        if(!repoResponse.ok){
+            throw new Error("Не удалось открыть GitHub-репозиторий.");
+        }
+
+        const repoData=await repoResponse.json();
+        const branch=repoData.default_branch;
+
+        repository={owner,repo,branch};
+
+        const treeResponse=await fetch(
+            `https://api.github.com/repos/${owner}/${repo}/git/trees/${branch}?recursive=1`
+        );
+
+        if(!treeResponse.ok){
+            throw new Error("Не удалось получить список файлов.");
+        }
+
+        const treeData=await treeResponse.json();
+
+        if(treeData.truncated){
+            throw new Error("GitHub вернул неполный список файлов.");
+        }
+
+        // Ищем HTML-файлы с ID нужного формата
+        // ТОЛЬКО непосредственно в корне репозитория.
+        const idPattern=/^[A-Za-z0-9-]+-\d{4}-[A-Za-z0-9]{4}$/i;
+
+        const files=treeData.tree.filter(file=>{
+            if(file.type!=="blob") return false;
+
+            // Исключаем все вложенные папки: pano и остальные.
+            if(file.path.includes("/")) return false;
+
+            const filename=file.path;
+            const slug=filename.replace(/\.html?$/i,"");
+
+            return /\.html?$/i.test(filename) &&
+                   idPattern.test(slug);
+        });
+
+        const uniqueFiles=[];
+        const seenIds=new Set();
+
+        for(const file of files){
+            const filename=file.path;
+            const id=filename.replace(/\.html?$/i,"");
+
+            if(seenIds.has(id)) continue;
+
+            seenIds.add(id);
+            uniqueFiles.push({file,id});
+        }
+
+        uniqueFiles.sort((a,b)=>a.id.localeCompare(b.id));
+
+        if(!uniqueFiles.length){
+            status.textContent="Файлы с подходящими ID не найдены.";
+            return;
+        }
+
+        for(const item of uniqueFiles){
+            const id=item.id;
+
+            // Используем только ID, без .html и без содержимого файла.
+            const tail=await makeHash(id+"-"+ORIGINAL);
+
+            const baseUrl=location.origin+"/"+encodePath(id);
+
+            const longUrl=baseUrl+"?.2tv;base64,"+tail;
+            const shortUrl=baseUrl+"?.2tv";
+
+            const filmUrl=location.origin+
+                "/film.html?id="+encodeURIComponent(id);
+
+            generatedFiles.push({
+                id:id,
+                long:longUrl,
+                short:shortUrl,
+                film:filmUrl
+            });
+
+            const card=document.createElement("div");
+            card.className="file";
+
+            const name=document.createElement("div");
+            name.className="filename";
+            name.textContent=id;
+
+            card.append(name);
+            card.append(createLinkBlock("1. Длинная ссылка",longUrl));
+            card.append(createLinkBlock("2. Короткая ссылка",shortUrl));
+            card.append(createLinkBlock("3. Ссылка film.html",filmUrl));
+
+            results.append(card);
+        }
+
+        status.textContent=
+            `Готово. Найдено ID: ${generatedFiles.length}. Выберите формат передачи.`;
+
+    }catch(error){
+        status.textContent="Ошибка: "+error.message;
+    }finally{
+        generateButton.disabled=false;
+    }
+}
+
+async function sendFormat(format,button){
+    const status=document.getElementById("status");
+    const token=document.getElementById("token").value.trim();
+    const workflow=document.getElementById("workflow").value.trim();
+
+    if(!generatedFiles.length || !repository){
+        status.textContent="Сначала создайте ссылки.";
+        return;
+    }
+
+    if(!token){
+        status.textContent="Вставьте GitHub Token.";
+        return;
+    }
+
+    if(!workflow){
+        status.textContent="Укажите имя workflow-файла.";
+        return;
+    }
+
+    const oldText=button.textContent;
+    button.disabled=true;
+    status.textContent="Передаю выбранные ID в GitHub Actions...";
+
+    try{
+        const apiUrl=
+            `https://api.github.com/repos/${repository.owner}/${repository.repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
+
+        const ids=generatedFiles.map(file=>file.id);
+
+        const response=await fetch(apiUrl,{
+            method:"POST",
+            headers:{
+                "Accept":"application/vnd.github+json",
+                "Authorization":"Bearer "+token,
+                "X-GitHub-Api-Version":"2022-11-28",
+                "Content-Type":"application/json"
+            },
+            body:JSON.stringify({
+                ref:repository.branch,
+                inputs:{
+                    format:format,
+                    ids:JSON.stringify(ids)
+                }
+            })
+        });
+
+        if(!response.ok){
+            const message=await response.text();
+            throw new Error(`GitHub ${response.status}: ${message}`);
+        }
+
+        const names={
+            long:"длинные ссылки",
+            short:"короткие ссылки",
+            film:"ссылки film.html"
+        };
+
+        status.textContent=
+            `Готово! Передано ID: ${ids.length}. Формат: ${names[format]}.`;
+
+    }catch(error){
+        status.textContent="Ошибка передачи: "+error.message;
+    }finally{
+        button.disabled=false;
+        button.textContent=oldText;
+    }
+}
+</script>
+</body>
+</html>
